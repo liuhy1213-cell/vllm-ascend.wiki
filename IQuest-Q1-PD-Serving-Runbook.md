@@ -18,7 +18,10 @@ version. This exact stack served the benchmark in
 
 Validated performance (closed-loop, GSM8K 90% prefix hit, 1k out): SLA point at
 concurrency **14** for 64k input and **9** for 100k input, TPOT 10.4–10.7 ms,
-100% success. See the benchmark page for details.
+100% success. Validated **twice** on 2026-11-08 — once against the n67 rebuild
+([benchmark page](PD-n67-Service-Rebuild-and-SLA-Benchmark)), once against the
+restored new5/new6 `-prof` backends — with the two rounds agreeing within
+run-to-run noise. Full probe tables, findings and re-run instructions: §9.
 
 ## 1. Topology
 
@@ -280,7 +283,117 @@ Never `docker restart` to kill an engine: container PID 1 is `sleep infinity`
 and the SIGKILL path can leak driver memory (a wedge-locked NPU needs an OS
 reboot to clear).
 
-## 9. Pitfalls
+## 9. Benchmark evidence & reproduction (evalscope-sla-kit)
+
+The exact stack of §0–§6 (engine `72dedd23c`, `env.override.sh` optimization set,
+Mooncake KV pool, MTP depth 3) was validated twice on 2026-11-08 with the kit's
+SLA auto-tune (closed-loop concurrency bisection):
+
+| Round | Backends behind `new5:1999` | Kit project id | Window (local, UTC+8) | SLA point |
+|---|---|---|---|---|
+| 1 | n67 rebuild: P 10.222.39.253 / D 10.222.44.20 | `iq-perf-2026-1108_181733391e85c` | 15:22–16:16 | **c14** (64k) / **c9** (100k) |
+| 2 | `-prof` deployment: P 10.222.34.63 / D 10.222.44.142 | `iq-perf-2026-1108-opt_09454800429c0` | 17:46–18:39 | **c14** (64k) / **c9** (100k) |
+
+Round 2 ran on the restored `-prof` engines (decode up since 11:58, prefill since
+~14:30; the live prefill cmdline was verified byte-identical to §5, and the proxy
+args on new5 confirmed `P 10.222.34.63:7100 / D 10.222.44.142:7100`). The two
+rounds agree within noise → c14/c9 is a property of this stack, not of one
+machine pair. Round-1 tables: [PD n67 Service Rebuild & SLA Benchmark
+§5](PD-n67-Service-Rebuild-and-SLA-Benchmark).
+
+### 9.1 Workload, kit flow, SLA criteria
+
+- Cases `gsm8k_{64k,100k}_1k_hit90pct_num8000`: GSM8K-derived prompts, ISL
+  65,536 / 102,400, OSL 1,024, **90% shared prefix** (`repeatRate0.9` datasets,
+  8,000 samples), streaming, temperature 0, `ignore_eos`, thinking off.
+- Flow per case: hixl connection warm-up (random 1k/1k @ c512, 1,024 req — steady
+  ~11.2k tok/s completion, spec accept 68.8%) → prefix-warm-up ladder (conc
+  1→2→…→64, `max_tokens 16`, 5×conc requests each; loads the 90% shared prefix —
+  58,982 / 92,160 tokens — into P's HBM cache + pool) → SLA auto-tune: closed-loop
+  doubling 1→2→4→8→16, then bisection; **2 runs per level**, probe = 2×conc
+  requests.
+- SLA: **mean TTFT ≤ 4,000 ms AND mean TPOT ≤ 25 ms**. Endpoint
+  `http://10.222.34.63:1999/v1/chat/completions`, model `IQuest-Q1`, tokenizer =
+  the W8A8C8-mxfp8 tree. Raw logs are stamped in container-UTC (8 h behind local).
+
+### 9.2 64k/1k — probes 1→2→4→8→16✗→12✓→14✓→15✗ → selected **c14** (56/56 ok)
+
+| Conc | TTFT avg/p99 (ms) | TPOT avg/p99 (ms) | Output tok/s | Total tok/s | SLA |
+|---:|---|---|---:|---:|---|
+| 1 | 839 / 849 | 5.9 / 6.0 | 150 | 9,716 | ✅ |
+| 2 | 911 / 933 | 7.7 / 8.9 | 211 | 13,702 | ✅ |
+| 4 | 949 / 1,051 | 8.5 / 9.9 | 289 | 18,792 | ✅ |
+| 8 | 1,025 / 1,348 | 10.1 / 11.9 | 524 | 34,080 | ✅ |
+| 12 | 2,005 / 9,587 | 10.5 / 13.5 | 591 | 38,432 | ✅ (p99 spiky) |
+| **14** | **3,721 / 12,121** | **10.6 / 13.3** | **626** | **40,718** | **✅ selected** |
+| 15 | 4,500 / 12,679 | 10.6 / 12.5 | 659 | 42,841 | ❌ TTFT |
+| 16 | 5,677 / 12,690 | 10.8 / 13.1 | 680 | 44,211 | ❌ TTFT |
+
+At c14 that is ≈2.5k tok/s/NPU total throughput across the 16 NPUs (closed-loop).
+
+### 9.3 100k/1k — probes 1→2→4→8→16✗→12✗→10✗→9✓ → selected **c9** (36/36 ok)
+
+| Conc | TTFT avg/p99 (ms) | TPOT avg/p99 (ms) | Output tok/s | Total tok/s | SLA |
+|---:|---|---|---:|---:|---|
+| 1 | 1,429 / 1,439 | 6.1 / 6.3 | 134 | 13,557 | ✅ |
+| 2 | 1,509 / 1,527 | 8.1 / 9.0 | 193 | 19,477 | ✅ |
+| 4 | 1,689 / 1,967 | 9.7 / 10.9 | 247 | 24,980 | ✅ |
+| 8 | 2,531 / 7,360 | 10.6 / 12.7 | 444 | 44,791 | ✅ |
+| **9** | **3,552 / 8,458** | **10.6 / 13.0** | **473** | **47,766** | **✅ selected** |
+| 10 | 5,136 / 10,345 | 10.5 / 12.3 | 475 | 47,963 | ❌ TTFT |
+| 12 | 8,599 / 13,510 | 10.7 / 14.4 | 408 | 41,171 | ❌ TTFT |
+| 16 | 15,359 / 24,181 | 10.7 / 13.1 | 442 | 44,642 | ❌ TTFT |
+
+### 9.4 Reading the numbers
+
+1. **TTFT is the only binding constraint.** TPOT sits at 5.9–10.8 ms avg
+   (p99 ≤ 14.4 ms) at every level — a 2.3× margin under the 25 ms bar. Failure
+   mode: TTFT p99 spikes first (8–9 s from c8+), then the mean crosses 4 s —
+   prefill queueing on P, not a decode limit.
+2. **Capacity scales with ISL**: 1.56× input (64k→100k) costs the SLA point 36%
+   (c14→c9).
+3. **MTP healthy under pressure**: spec accept 70–73%, 3.3–3.7 tok/iter at every
+   level in both rounds.
+4. **The reported KV hit of 0% is a metric gap, not reality**: c1 TTFT of 839 ms
+   @ 64k / 1,429 ms @ 100k (a raw, unhit prefill would need ~5 s / ~8.5 s) proves
+   the 90% prefix hits land; the API just does not surface `cached_tokens`.
+5. **Stability**: 536/536 probe requests succeeded across both cases in round 2
+   (100% at every level), zero engine anomalies.
+6. **Closed-loop caveat**: these are latency-first concurrency numbers; do not
+   compare against the open-loop hybrid-KV throughput figure (~7,105 tok/s/NPU at
+   rate 1.8, [PD-Hybrid-KV-Optimization](PD-Hybrid-KV-Optimization)).
+
+### 9.5 Artifacts (SFS: `/mnt/sfs_turbo/work/chensq/tools/evalscope-sla-kit/`)
+
+| Artifact | Round 2 (§9.2–9.3 tables) | Round 1 (n67 page) |
+|---|---|---|
+| 64k raw log | `logs/proj_iq-perf-2026-1108-opt_09454800429c0_gsm8k_64k_1k_hit90pct_num8000_20261108_094610.log` | `logs/proj_iq-perf-2026-1108_181733391e85c_gsm8k_64k_1k_hit90pct_num8000_20261108_072241.log` |
+| 100k raw log | `logs/proj_iq-perf-2026-1108-opt_09454800429c0_gsm8k_100k_1k_hit90pct_num8000_20261108_101127.log` | `logs/proj_iq-perf-2026-1108_181733391e85c_gsm8k_100k_1k_hit90pct_num8000_20261108_074808.log` |
+| 64k SLA summary | `results/gsm8k_64k_1k_hit90pct/20261108_095224/IQuest-Q1/sla_summary.json` | `results/gsm8k_64k_1k_hit90pct/20261108_072858/IQuest-Q1/` |
+| 100k SLA summary | `results/gsm8k_100k_1k_hit90pct/20261108_101614/IQuest-Q1/sla_summary.json` | `results/gsm8k_100k_1k_hit90pct/20261108_075312/IQuest-Q1/` |
+
+Per-run HTML reports and per-request CSV/JSON live next to each summary.
+Datasets: `datasets/GSM8K-in{65536,102400}-num8000-IQuest-Q1-W8A8C8-mxfp8-repeatRate0.9.prompts.txt`
+plus prefix warm-up files `prefix-GSM8K-in{58982,92160}-num1-…`.
+
+### 9.6 Re-running
+
+```bash
+cd /mnt/sfs_turbo/work/chensq/tools/evalscope-sla-kit
+python3 webapp.py --port 8300
+# web console → 配置项: URL http://10.222.34.63:1999/v1/chat/completions,
+#   model IQuest-Q1, tokenizer /mnt/sfs_turbo/models/IQuest-Q1-W8A8C8-mxfp8
+# → 测试用例: enable gsm8k_{64k,100k}_1k_hit90pct_num8000 (SLA 4000/25, num 8000)
+# → 测试工程: run project  (round 2 = iq-perf-2026-1108-opt_09454800429c0)
+bash run.sh --report --npu 16        # summarize existing results, per-NPU conversion
+```
+
+Cases defined in `config.yaml` can also be run CLI-only via
+`bash run.sh --only <scene-id>`. Run 64k first, then 100k (as round 2 did); the
+prefix ladder re-populates P's cache per case, so order affects warm-up cost
+only, not results.
+
+## 10. Pitfalls
 
 1. **Container pid ≠ host pid** — kill host-side processes via host
    `pgrep -f "python3.*<pattern>"`; container-namespace pids are useless outside.

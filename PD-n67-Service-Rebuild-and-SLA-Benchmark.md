@@ -250,6 +250,17 @@ Per-run HTML reports and per-request JSON/CSV live next to each `performance_sum
 W4A4C8 result on new78 (~7,105 tok/s/NPU at open-loop rate 1.8) is not directly
 comparable. Re-run with the kit's open-loop mode for like-for-like.
 
+### 5.1 Independent re-validation on the restored `-prof` backends (round 2)
+
+After n67 was handed back (17:07) and the proxy repointed to the restored
+new5/new6 engines (P 10.222.34.63 / D 10.222.44.142, same engine `72dedd23c`,
+live cmdlines verified), the same two cases were re-run — kit project
+`iq-perf-2026-1108-opt_09454800429c0`, 17:46–18:39 local. Same SLA points
+**c14 (64k) / c9 (100k)**, all metrics within run-to-run noise of round 1
+(64k c14: TTFT 3,721/12,121 ms, TPOT 10.6, 626 tok/s; 100k c9: TTFT 3,552/8,458 ms,
+TPOT 10.6, 473 tok/s; 536/536 requests ok). Full tables, findings and artifacts:
+[IQuest-Q1 PD Serving Runbook §9](IQuest-Q1-PD-Serving-Runbook).
+
 ## 6. Pitfalls (new this round)
 
 1. **Container pid ≠ host pid**: pids from `docker exec … pgrep` are useless for a host
