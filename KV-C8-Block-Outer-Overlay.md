@@ -27,7 +27,7 @@ that killed every earlier attempt, and why the measured capacity gain is
 | Capacity | 2,696,020 KV tokens, "Maximum concurrency @131k" = 20.57×; A/B vs bf16 KV **×1.1815** (2-node PD deployment cross-check: ×1.1786, Δ0.25%) |
 | Accuracy | GSM8K-100 96 (bf16 leg 97, gate ≥96); needle-in-haystack 128k 6/6 on two seeds; sink-attention retest pass |
 | Perf gate (c28 × 2) | median 1,036.8 vs the bf16-KV anchor 1,036.9 output tok/s (**−0.01%**); TPOT p50 23.6 / 22.5 ms (SLA ≤ 25); 112/112 completed × 2, zero failures |
-| 2 h soak | c28, 7,200 requests back-to-back (~116 min under load) — the first time this gate has been run to full length (previous best 57 min): running clean at the time of writing (80+ min in: Running 27–28 pinned, KV usage flat at ~15.7%, zero preemptions / OOM / error lines, TPOT flat vs the gate runs); final numbers appended below when the run closes |
+| 2 h soak | c28, 7,200 requests back-to-back, **111.0 min under load** — the first full-length run of this gate (previous best 57 min): **7,200/7,200 completed, zero failed**; 0 preemptions / 0 OOM / 0 error lines in the engine log; output **1,081 tok/s per instance (+4.3% vs the short-run gate median — no long-run decay)**; TPOT p50/p99 25.0/35.1 ms (p50 rides the 25 ms SLA line, +1.5–2.5 ms over the short gate runs, flat with no divergence); TTFT p99 1.65 s — better than the gate runs because the prefix cache stays fully warm for hours |
 
 MTP quality at the anchor workload: acceptance 32.3%, accepted length 2.62 at
 64k context (3.89 on the production chat workload — same split as before).
