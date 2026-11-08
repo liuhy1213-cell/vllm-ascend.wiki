@@ -162,6 +162,17 @@ The checkpoint can carry an MXFP8 KV recipe, and `--kv-cache-dtype mxfp8` with
 full-attention group: `bytes_per_block` drops from 26 × 65,536 to 21 × 65,536
 because the sliding group then sets the cost, i.e. a 1.24× pool.
 
+The ratio is best reasoned about **per token**, not per block. With the C8
+kernel pinned to 512-token blocks the real C8 page is 135,168 bytes (270,336 at
+1,024 tokens), while a bf16 sliding layer costs 65,536 bytes per 128-token
+block. Over one 512-token window: 26 bf16 layers cost 6,815,744 bytes
+(13,312 B/token), whereas full-group C8 next to bf16 sliding costs
+max(25 x 135,168, 21 x 262,144) = 5,505,024 bytes (10,752 B/token) - still
+1.238x, with 39% slot waste in the full group and a hard ceiling near 1.7x.
+Normalising the budget by token window rather than by group block size is what
+keeps the accounting honest; dividing by block size is how a V2 budget ended up
+over-committed by 3.4x.
+
 It cannot be enabled on today's allocator. With the layer-outer layout, groups
 alias the backing from byte 0 and each layer's page grid is its own page size,
 so two *different* block ids from different groups land on overlapping bytes
