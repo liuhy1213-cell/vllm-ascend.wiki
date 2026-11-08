@@ -1,0 +1,138 @@
+# PD-Disaggregated Hybrid KV Cache on Ascend (IQuest-Q1, 1P1D)
+
+Notes from taking an IQuest-Q1 prefill/decode-disaggregated deployment from
+2.2k to 7.1k total tokens/s per NPU inside its latency SLA, and the three
+vllm-ascend gaps that only surface once the hybrid KV cache manager is on.
+
+- **Date**: 2026-11-08
+- **Hardware**: 2 nodes × 8 Ascend 950DT (1 prefill node + 1 decode node, TP8 each)
+- **Serving**: vLLM-Ascend `v0.30.0-a5-openeuler`, Mooncake P→D KV transfer,
+  MTP eagle ×5, `FULL_DECODE_ONLY` ACL graph on the decode side
+- **Model**: IQuest-Q1; final run uses the W4A4C8 mxfp4 checkpoint (164 GB),
+  attention W8A8 + experts W4A4, KV cache kept in bf16
+- **Load**: 64k input / 1k output, 90% shared prefix, `ignore_eos`
+- **SLA**: mean TPOT ≤ 25 ms **and** p99 TTFT ≤ 4 s
+
+## Result
+
+| Metric | Baseline | After |
+|---|---:|---:|
+| Decode-side KV pool | 1,074,944 tokens | **4,512,525 tokens** |
+| Decode `Maximum concurrency @131k` | 8.20× | **34.43×** |
+| SLA-compliant throughput (total tok/s per NPU) | ~2,250 | **~7,105 (3.15×)** |
+| mean TPOT at that point | 16.3 ms | 21.5 ms |
+| p99 TTFT at that point | 2.4 s | 2.3–2.6 s |
+| GSM8K-100 through the PD path | 94–95 | **96**, 0 errors |
+
+Steady state was measured with five consecutive runs of 1,200 requests at
+1.75 req/s (57 minutes under load): 7,101 / 7,107 / 7,091 / 7,116 / 7,105
+tok/s per NPU, drift < 0.4%, zero failed requests, zero preemptions.
+
+## What actually moved the needle
+
+1. **Re-enable the hybrid KV cache manager** (drop
+   `--disable-hybrid-kv-cache-manager`). The model has 25 full-attention and
+   63 sliding-window layers; with the flag on, all 88 layers are promoted to
+   full attention and every sliding layer stores its KV at full length. This
+   alone took the decode pool from 1.07M to 3.22M tokens.
+2. **W4A4C8 weights** (164 GB vs 309 GB): weights drop from 39.7 to 21.35 GiB
+   per card, which the planner hands back as KV — 3.22M → 4.51M tokens.
+3. **Two configuration details** that matter as much as the code:
+   - turn the external KV *pool* off (it contributed 1.7% prefix hits while
+     its block-hash keys conflict with sliding-window block reuse), but keep
+     the **HBM prefix cache** on the prefill side — that is where the 94% hit
+     rate comes from;
+   - raise `max-num-batched-tokens` above the request length (4,096 could not
+     hold one 6,400-token request).
+
+## Three gaps in vllm-ascend that only appear with hybrid on
+
+### 1. The Mooncake connector had no generic hybrid registration branch
+
+`register_kv_caches` handled the uniform layout, Mamba models and the
+DeepSeek-V4 shared-page layout; a GQA full + sliding-window model fell through
+to `TypeError: Mooncake connector does not support this type kv_cache now`.
+
+The fix registers one transfer address and block length per layer (reusing the
+interleaved `[K_b | V_b]` span detection) and fills `addr_group_idx`, which the
+hybrid transfer loop uses to pick the right per-group block ids. **The order
+matters**: emit addresses in *model layer order*, not dictionary order. The
+runner hands `kv_caches` over group-major, and a speculative-decoding draft
+layer inside the first group shifts every later index by one — the pool sizes
+still look right, but the decode side silently reads another layer's KV. The
+symptom was a first-token logprob that differed from the prefill engine by
+2–3 nats, non-deterministically.
+
+### 2. Attention-only hybrid duplicated the whole pool
+
+`_allocate_kv_cache` only enabled the single shared `hybrid_backing` when the
+model **also** had Mamba layers. A full + sliding-window model therefore
+materialised one private buffer per layer (`num_blocks × page_size` each),
+3.4× the memory vLLM budgets, and the planner compensated by scaling the
+budget down by `largest_group / sum_of_all_layers` (0.29 here). The net effect:
+enabling hybrid made the pool **smaller** than the uniform layout it replaced
+(940k vs 1.07M tokens).
+
+The groups alias one backing from byte 0 and a block id belongs to one group
+at a time, so one allocation serves all of them; the allocator just has to
+expose each layer as a contiguous `num_blocks × page` run. The same predicate
+then has to make the worker skip the per-layer budget scale.
+
+### 3. `envs` in that module is `vllm.envs`
+
+Importing `vllm_ascend.envs` as `envs` silently shadows it; the failure shows
+up much later as
+`AttributeError: module 'vllm_ascend.envs' has no attribute 'VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT'`
+followed by `malloc(): unsorted double linked list corrupted`. Use an alias.
+
+## Sizing math worth knowing before you try hybrid
+
+vLLM splits layers into equal-size groups: 26 full + 63 sliding becomes four
+groups of 26 / 21 / 21 / 21 layers, and `bytes_per_block` is the *largest*
+group's pages (26 × 65,536 B here), not the sum. A 64k request costs
+500 blocks in the full group plus ~32 in each sliding group — 596 blocks. The
+sliding groups therefore waste most of each block (their pages are only live
+inside the window), which is why splitting into more, smaller groups is what
+makes hybrid pay off.
+
+## Measurement lessons
+
+**Short runs overstate the operating point.** Throughput equals
+`achieved req/s × tokens per request`, and a one-minute burst never reaches the
+offered rate. A 120-prompt run offered at 2.2 req/s completed 1.57 req/s; the
+same shape at 1.8 req/s over 1,200 prompts held 1.75 req/s for 11 minutes. A
+1,200-prompt run at rate 2.0 sustained 1.93 req/s but its p99 TTFT reached
+23 s — the decode side sat pinned at `max-num-seqs` with a waiting queue that
+never drained. Sustained capacity was ~1.9 req/s, so the operating point is
+1.8, and only a long run shows it.
+
+**Do not gate correctness on generated text.** Two engines with different
+batching flip greedy choices on near-ties (a 0.02–0.03 logprob gap is enough).
+Compare the **first-token logprob** instead: the prefill engine's top-1 token
+must land in the decode engine's top-5 with |Δlogprob| ≤ 0.1 nat. Misaligned
+KV shows up as 2–3 nats.
+
+**Kill benchmark clients inside the container.** Killing the host-side wrapper
+leaves the container-side client running; two overlapping runs add their
+arrival rates together and every latency number becomes fiction.
+
+## What did not help (measured, negative results)
+
+- `enable_fused_o_proj_ar` + `enable_iquest_triton_qk_norm` together:
+  within the ±5% noise band at rate 1.8 (4,845 / 5,095 vs 5,008 / 5,122).
+- MTP depth 3 instead of 5: 6,448 vs 6,388 tok/s per NPU, but TPOT rose from
+  20.8 to 23.1 ms — acceptance saturates in the first two or three draft
+  tokens while the verify pass still streams the full weight set.
+
+## Where the remaining headroom is
+
+A `torch_npu` profile of the decode step at 64k context (628 steps, op time
+per step 24.9 ms) splits as: MoE matmuls 29.7%, attention 25.2%, elementwise
+17.4%, RMSNorm 8.2%, routing 7.6%, other matmuls 7.4%, quantization 4.5%.
+Attention is the most attractive target, but KV-C8 (`--kv-cache-dtype mxfp8`)
+only applies to the full-attention group: the sliding-window operator has no
+exact path for masked-window attention under quantization yet, and the P→D
+connector copies raw blocks, so both sides must agree on the dtype. That leaves
+a ~1.24× pool increase from C8 on the full group alone, which additionally
+requires switching the KV allocator to block-outer geometry so groups with
+different page sizes cannot overlap.
