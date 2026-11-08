@@ -174,9 +174,21 @@ that accept the strided raw tensor. Upstream says the same thing: layer-outer
 is documented as supported only for uniform page sizes, and the only mixed-page
 packing path is gated on `layout.is_block_outermost`.
 
-The other half of the risk is the C8 attention path itself: prefill (TND) and
-the sink correction have not been exercised in a deployment, so validate the
-operator single-node before touching the allocator.
+Before touching the allocator we validated the operator on a single node, and
+it came out clean: with the block-size guard bypassed, GSM8K-100 scores
+{95, 97} with zero errors and the sink correction in the chain. So the C8
+attention path (QFA + sink) is accurate.
+
+The `--kv-cache-dtype-skip-layers` route itself is dead, though. That flag only
+acts at module level; the platform then rewrites the block size (512 -> 1024)
+and unifies every layer onto one 270,336-byte page, which forces private
+per-layer allocation (the 0.2921 budget scale returns) and loses 5.3x capacity
+- 448,133 tokens against 2,387,389 for the bf16 layout, because a sliding
+group's 128-token block ends up paying a 270,336-byte page (2,112 B/token).
+
+So path A is: block-outer as_strided geometry, budget semantics normalised per
+token, and mixed block sizes across groups - then re-measure capacity before
+anything else.
 
 ## Tuning knobs that mattered (in order)
 
