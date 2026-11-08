@@ -280,3 +280,6 @@ ssh new5  "bash /mnt/sfs_turbo/work/chensq/infer/iq-vllm-bf16/deploy/iquest-1p1d
 
 Deploy dir: `/mnt/sfs_turbo/work/chensq/infer/iq-vllm-bf16/deploy/iquest-1p1d-2m-v0.30.0-mooncake-prof-n67`;
 Chinese full report: `docs/PD_n67_服务重建与SLA压测报告_20261108.md` in the iq-vllm-bf16 workspace.
+To re-create this service elsewhere, follow
+[IQuest-Q1 PD Serving Runbook](IQuest-Q1-PD-Serving-Runbook) (engine version
+archived as branch `iquest-q1-pd-quant-prof` @ `72dedd23c`).
