@@ -194,6 +194,22 @@ unless handled first.
   auto-tune probes (concurrency 1→2→4→8→16, then bisect; closed-loop).
 - Logs are stamped in container-UTC (8 h behind local).
 
+### 5.0 Artifacts (all on SFS, shared mount)
+
+| Artifact | Path (under `/mnt/sfs_turbo/work/chensq/tools/evalscope-sla-kit/`) |
+|---|---|
+| 64k raw run log | `logs/proj_iq-perf-2026-1108_181733391e85c_gsm8k_64k_1k_hit90pct_num8000_20261108_072241.log` |
+| 100k raw run log | `logs/proj_iq-perf-2026-1108_181733391e85c_gsm8k_100k_1k_hit90pct_num8000_20261108_074808.log` |
+| 64k merged summary | `results/gsm8k_64k_1k_hit90pct/20261108_072858/IQuest-Q1/performance_summary.txt` |
+| 100k merged summary | `results/gsm8k_100k_1k_hit90pct/20261108_075312/IQuest-Q1/performance_summary.txt` |
+| 64k dataset | `datasets/GSM8K-in65536-num8000-IQuest-Q1-W8A8C8-mxfp8-repeatRate0.9.prompts.txt` |
+| 100k dataset | `datasets/GSM8K-in102400-num8000-IQuest-Q1-W8A8C8-mxfp8-repeatRate0.9.prompts.txt` |
+| 64k prefix warmup file | `datasets/prefix-GSM8K-in58982-num1-IQuest-Q1-W8A8C8-mxfp8.prompts.txt` |
+| 100k prefix warmup file | `datasets/prefix-GSM8K-in92160-num1-IQuest-Q1-W8A8C8-mxfp8.prompts.txt` |
+
+Per-run HTML reports and per-request JSON/CSV live next to each `performance_summary.txt`
+(same `results/.../IQuest-Q1/` directory).
+
 ### 64k/1k (probes 1→2→4→8→16✗→12→14→15✗; selected **c14**, 56/56)
 
 | Conc | TTFT avg/p99 (ms) | TPOT avg (ms) | Output tok/s | SLA |
