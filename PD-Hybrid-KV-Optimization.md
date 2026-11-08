@@ -136,3 +136,56 @@ connector copies raw blocks, so both sides must agree on the dtype. That leaves
 a ~1.24× pool increase from C8 on the full group alone, which additionally
 requires switching the KV allocator to block-outer geometry so groups with
 different page sizes cannot overlap.
+
+## Verified across three deployment shapes
+
+The same change set was checked in three configurations, and the last one is
+worth knowing about if you only run colocated vLLM:
+
+| Shape | Gate | Result |
+|---|---|---|
+| 1P1D, TP8 each | KV pool, first-token logprobs, throughput | 4.51M decode tokens; five-length logprob gate passes at 0.0005 nat; **7,095 tok/s per NPU** at 1.75 req/s, TPOT 21.6 ms, p99 TTFT 2.7 s, 0 failed |
+| Colocated (V2 runner, bf16 KV, block 128) | KV pool, c28 closed loop, GSM8K | **KV 696,673 → 2,387,389 tokens (3.43×)**; c28 1,036.9 vs 997.5 baseline (+3.9%); GSM8K 94/95 with no new reasoning errors |
+| Single node (V1 runner), smoke | health, determinism | passes; note the V1 path still logs the per-layer budget scaling, so the pool gain only appears on V2 |
+
+The colocated row is the surprising one: the shared-pool allocation fix is not
+PD-specific. Without it the planner multiplies the budget by
+`largest_group / sum_of_all_layers` (0.2921 here); with it the factor
+disappears, and the measured gain was 3.4268 against an expected 3.4235 — the
+accounting closes to 0.1%. If you run a hybrid model on V2 without PD, check
+whether you are still paying that 0.29 factor.
+
+## A 24% KV-C8 gain exists but needs a different allocator geometry
+
+The checkpoint can carry an MXFP8 KV recipe, and `--kv-cache-dtype mxfp8` with
+`--kv-cache-dtype-skip-layers sliding_window` would quantize only the
+full-attention group: `bytes_per_block` drops from 26 × 65,536 to 21 × 65,536
+because the sliding group then sets the cost, i.e. a 1.24× pool.
+
+It cannot be enabled on today's allocator. With the layer-outer layout, groups
+alias the backing from byte 0 and each layer's page grid is its own page size,
+so two *different* block ids from different groups land on overlapping bytes
+(full group layer 0 block 1 covers [33,792, 67,584) while sliding layer 0
+block 0 covers [0, 65,536)). Relaxing the "all groups must have the same page
+size" predicate is therefore not enough - it silently corrupts KV. The fix is a
+block-outer geometry (`as_strided`, `stride(0) = bytes_per_block`), a matching
+change in the connector to separate `block_len` from `block_stride`, and views
+that accept the strided raw tensor. Upstream says the same thing: layer-outer
+is documented as supported only for uniform page sizes, and the only mixed-page
+packing path is gated on `layout.is_block_outermost`.
+
+The other half of the risk is the C8 attention path itself: prefill (TND) and
+the sink correction have not been exercised in a deployment, so validate the
+operator single-node before touching the allocator.
+
+## Tuning knobs that mattered (in order)
+
+1. hybrid KV cache manager on, external KV pool off, HBM prefix cache on;
+2. W4A4C8 weights (21.35 vs 39.7 GiB per card comes back as KV);
+3. prefill `max-num-batched-tokens` above one request length;
+4. graph capture sizes covering the new concurrency.
+
+Everything else we tried was inside noise or worse: fused o_proj all-reduce and
+the Triton QK-norm switch together (within ±5%), a shallower MTP draft (worse
+TPOT), and extra elementwise fusion (the decode step is 30% MoE matmul and 25%
+attention, so single-digit wins at best).
