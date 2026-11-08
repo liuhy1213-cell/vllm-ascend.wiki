@@ -185,11 +185,14 @@ The protocol, in order:
 
 ## What is still open
 
-- **Transfer merge for the PD form** (one pull per block-run for packed
-  same-spec group layers): patch is in, validation in progress; target is to
-  erase the −7.6% PD-side transfer inflation.
+- **Transfer merge for the PD form**: validated on the real P→D path — merged
+  views fire, per-request transfer drops to ~571 MB (below the bf16 leg's
+  731 MB) — and with it the −7.6% PD-side gap **did not** move, falsifying the
+  transfer-inflation attribution. The real finding is a load-dependent C8
+  step-time degradation specific to the PD decode side; full story and evidence
+  in [KV-C8 Overlay on the PD form](KV-C8-Overlay-PD-Form-AB).
 - **Mainline reflow** of the S2 series (grouping, block lift, draft handling,
-  connector geometry) after the transfer merge validates.
+  connector geometry) after the PD-form findings settle.
 
 See also: [PD-Disaggregated Hybrid KV Cache](PD-Hybrid-KV-Optimization) for
 the S1 stage and the three connector/allocator gaps it fixed.
